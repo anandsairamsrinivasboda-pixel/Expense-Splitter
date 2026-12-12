@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_FLOOR
 import hashlib
 import hmac
 import secrets
@@ -745,3 +746,392 @@ def add_participant(
 
     db.refresh(new_member)
     return _member_to_out(new_member, {})
+
+# ---------------------------------------------------------
+# 3. Entries, Splits & Expense History (Week 2 — Page 2 & 3)
+# ---------------------------------------------------------
+def _display_name_for_member(
+    member: models.GroupMember, user_map: Dict[int, models.User]
+) -> str:
+    if member.user_id is not None:
+        user = user_map.get(member.user_id)
+        if user is not None and not user.is_active:
+            return "Deleted User"
+    return member.display_name
+
+
+def _load_group_member_context(
+    db: Session, group_id: int
+) -> tuple[Dict[int, models.GroupMember], Dict[int, models.User]]:
+    members = (
+        db.query(models.GroupMember)
+        .filter(models.GroupMember.group_id == group_id)
+        .all()
+    )
+    member_map = {m.member_id: m for m in members}
+    user_map = _load_user_map(db, members)
+    return member_map, user_map
+
+
+def _validate_members_in_group(
+    payload: schemas.EntryBase, member_map: Dict[int, models.GroupMember]
+) -> None:
+    referenced_ids = [p.member_id for p in payload.payers] + [
+        s.member_id for s in payload.splits
+    ]
+    for mid in referenced_ids:
+        if mid not in member_map:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Participant member_id {mid} does not belong to this group.",
+            )
+
+
+def _resolve_entry_title(
+    payload: schemas.EntryBase,
+    member_map: Dict[int, models.GroupMember],
+    user_map: Dict[int, models.User],
+) -> str:
+    if payload.title is not None:
+        return payload.title
+    from_name = _display_name_for_member(
+        member_map[payload.payers[0].member_id], user_map
+    )
+    to_name = _display_name_for_member(
+        member_map[payload.splits[0].member_id], user_map
+    )
+    return f"Settlement: {from_name} → {to_name}"
+
+
+def _resolve_entry_date(payload: schemas.EntryBase) -> datetime:
+    if payload.entry_date is None:
+        return models.utc_now()
+    return _to_utc_aware(payload.entry_date)
+
+
+def _calculate_split_rows(
+    payload: schemas.EntryBase,
+) -> List[tuple[int, int, Optional[float]]]:
+    if payload.entry_type == "TRANSFER":
+        return [(payload.splits[0].member_id, payload.total_amount_paise, None)]
+
+    ordered_splits = sorted(payload.splits, key=lambda s: s.member_id)
+
+    if payload.split_type == "EQUALLY":
+        count = len(ordered_splits)
+        base = payload.total_amount_paise // count
+        rem = payload.total_amount_paise % count
+        return [
+            (s.member_id, base + (1 if idx < rem else 0), None)
+            for idx, s in enumerate(ordered_splits)
+        ]
+
+    if payload.split_type == "PERCENTAGE":
+        total_dec = Decimal(payload.total_amount_paise)
+        items = []
+        for s in ordered_splits:
+            pct_dec = Decimal(str(s.percentage_value))
+            raw_exact = (total_dec * pct_dec) / Decimal("100")
+            base = int(raw_exact.to_integral_value(rounding=ROUND_FLOOR))
+            frac = raw_exact - Decimal(base)
+            items.append([s.member_id, base, frac, s.percentage_value])
+
+        rem = payload.total_amount_paise - sum(item[1] for item in items)
+        if rem < 0 or rem > len(items):
+            raise HTTPException(
+                status_code=400,
+                detail="Percentages must add up to exactly 100% for this amount.",
+            )
+
+        remainder_order = sorted(
+            range(len(items)), key=lambda idx: (-items[idx][2], items[idx][0])
+        )
+        for idx in remainder_order[:rem]:
+            items[idx][1] += 1
+
+        items.sort(key=lambda item: item[0])
+        return [(item[0], item[1], item[3]) for item in items]
+
+    # split_type == "AMOUNT"
+    return [(s.member_id, s.owed_amount_paise, None) for s in ordered_splits]
+
+
+def _build_entry_out(
+    entry: models.Entry,
+    payers: List[models.EntryPayer],
+    splits: List[models.EntrySplit],
+    member_map: Dict[int, models.GroupMember],
+    user_map: Dict[int, models.User],
+) -> schemas.EntryOut:
+    payers_sorted = sorted(payers, key=lambda p: p.member_id)
+    splits_sorted = sorted(splits, key=lambda s: s.member_id)
+    return schemas.EntryOut(
+        entry_id=entry.entry_id,
+        group_id=entry.group_id,
+        title=entry.title,
+        entry_type=entry.entry_type,
+        total_amount_paise=entry.total_amount_paise,
+        split_type=entry.split_type,
+        entry_date=entry.entry_date,
+        created_at=entry.created_at,
+        payers=[
+            schemas.EntryPayerOut(
+                payer_id=p.payer_id,
+                member_id=p.member_id,
+                user_id=member_map[p.member_id].user_id,
+                display_name=_display_name_for_member(
+                    member_map[p.member_id], user_map
+                ),
+                paid_amount_paise=p.paid_amount_paise,
+            )
+            for p in payers_sorted
+        ],
+        splits=[
+            schemas.EntrySplitOut(
+                split_id=s.split_id,
+                member_id=s.member_id,
+                user_id=member_map[s.member_id].user_id,
+                display_name=_display_name_for_member(
+                    member_map[s.member_id], user_map
+                ),
+                owed_amount_paise=s.owed_amount_paise,
+                percentage_value=s.percentage_value,
+            )
+            for s in splits_sorted
+        ],
+    )
+
+
+def _fetch_entry_out(
+    db: Session,
+    entry: models.Entry,
+    member_map: Dict[int, models.GroupMember],
+    user_map: Dict[int, models.User],
+) -> schemas.EntryOut:
+    payers = (
+        db.query(models.EntryPayer)
+        .filter(models.EntryPayer.entry_id == entry.entry_id)
+        .all()
+    )
+    splits = (
+        db.query(models.EntrySplit)
+        .filter(models.EntrySplit.entry_id == entry.entry_id)
+        .all()
+    )
+    return _build_entry_out(entry, payers, splits, member_map, user_map)
+
+
+@app.post("/entries", response_model=schemas.EntryOut)
+def create_entry(
+    payload: schemas.EntryCreate,
+    user_id: int = Query(...),
+    db: Session = Depends(database.get_db),
+):
+    _require_group_and_member(db, payload.group_id, user_id)
+    member_map, user_map = _load_group_member_context(db, payload.group_id)
+    _validate_members_in_group(payload, member_map)
+
+    title = _resolve_entry_title(payload, member_map, user_map)
+    entry_date = _resolve_entry_date(payload)
+    split_rows = _calculate_split_rows(payload)
+
+    entry = models.Entry(
+        group_id=payload.group_id,
+        title=title,
+        entry_type=payload.entry_type,
+        total_amount_paise=payload.total_amount_paise,
+        split_type=payload.split_type,
+        entry_date=entry_date,
+    )
+    db.add(entry)
+    db.flush()
+
+    for p in payload.payers:
+        db.add(
+            models.EntryPayer(
+                entry_id=entry.entry_id,
+                member_id=p.member_id,
+                paid_amount_paise=p.paid_amount_paise,
+            )
+        )
+
+    for member_id, owed_paise, pct_value in split_rows:
+        db.add(
+            models.EntrySplit(
+                entry_id=entry.entry_id,
+                member_id=member_id,
+                owed_amount_paise=owed_paise,
+                percentage_value=pct_value,
+            )
+        )
+
+    db.commit()
+    db.refresh(entry)
+    return _fetch_entry_out(db, entry, member_map, user_map)
+
+
+@app.get("/groups/{group_id}/entries", response_model=schemas.GroupExpensesOut)
+def get_group_entries(
+    group_id: int,
+    user_id: int = Query(...),
+    search: Optional[str] = Query(default=None),
+    db: Session = Depends(database.get_db),
+):
+    _, membership = _require_group_and_member(db, group_id, user_id)
+    entries = (
+        db.query(models.Entry)
+        .filter(models.Entry.group_id == group_id)
+        .order_by(models.Entry.entry_date.desc(), models.Entry.entry_id.desc())
+        .all()
+    )
+    if not entries:
+        return schemas.GroupExpensesOut(
+            group_id=group_id,
+            paid_by_me_paise=0,
+            my_expenses_paise=0,
+            total_expenses_paise=0,
+            entries=[],
+        )
+
+    entry_ids = [e.entry_id for e in entries]
+    payers = (
+        db.query(models.EntryPayer)
+        .filter(models.EntryPayer.entry_id.in_(entry_ids))
+        .all()
+    )
+    splits = (
+        db.query(models.EntrySplit)
+        .filter(models.EntrySplit.entry_id.in_(entry_ids))
+        .all()
+    )
+
+    payers_by_entry: Dict[int, List[models.EntryPayer]] = {}
+    for p in payers:
+        payers_by_entry.setdefault(p.entry_id, []).append(p)
+
+    splits_by_entry: Dict[int, List[models.EntrySplit]] = {}
+    for s in splits:
+        splits_by_entry.setdefault(s.entry_id, []).append(s)
+
+    member_map, user_map = _load_group_member_context(db, group_id)
+    search_term = search.strip().lower() if search else ""
+
+    paid_by_me = 0
+    my_expenses = 0
+    total_expenses = 0
+    entry_outs: List[schemas.EntryOut] = []
+
+    for e in entries:
+        e_payers = payers_by_entry.get(e.entry_id, [])
+        e_splits = splits_by_entry.get(e.entry_id, [])
+
+        # Transfers settle debts and do not inflate group spending totals
+        if e.entry_type in ("EXPENSE", "INCOME"):
+            sign = 1 if e.entry_type == "EXPENSE" else -1
+            total_expenses += sign * e.total_amount_paise
+            for p in e_payers:
+                if p.member_id == membership.member_id:
+                    paid_by_me += sign * p.paid_amount_paise
+            for s in e_splits:
+                if s.member_id == membership.member_id:
+                    my_expenses += sign * s.owed_amount_paise
+
+        if search_term and search_term not in e.title.lower():
+            continue
+
+        entry_outs.append(
+            _build_entry_out(e, e_payers, e_splits, member_map, user_map)
+        )
+
+    return schemas.GroupExpensesOut(
+        group_id=group_id,
+        paid_by_me_paise=paid_by_me,
+        my_expenses_paise=my_expenses,
+        total_expenses_paise=total_expenses,
+        entries=entry_outs,
+    )
+
+
+@app.get("/entries/{entry_id}", response_model=schemas.EntryOut)
+def get_entry(
+    entry_id: int,
+    user_id: int = Query(...),
+    db: Session = Depends(database.get_db),
+):
+    entry = db.query(models.Entry).filter(models.Entry.entry_id == entry_id).first()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Entry not found.")
+    _require_group_and_member(db, entry.group_id, user_id)
+    member_map, user_map = _load_group_member_context(db, entry.group_id)
+    return _fetch_entry_out(db, entry, member_map, user_map)
+
+
+@app.put("/entries/{entry_id}", response_model=schemas.EntryOut)
+def update_entry(
+    entry_id: int,
+    payload: schemas.EntryUpdate,
+    user_id: int = Query(...),
+    db: Session = Depends(database.get_db),
+):
+    entry = db.query(models.Entry).filter(models.Entry.entry_id == entry_id).first()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Entry not found.")
+    _require_group_and_member(db, entry.group_id, user_id)
+
+    member_map, user_map = _load_group_member_context(db, entry.group_id)
+    _validate_members_in_group(payload, member_map)
+
+    entry.title = _resolve_entry_title(payload, member_map, user_map)
+    entry.entry_type = payload.entry_type
+    entry.total_amount_paise = payload.total_amount_paise
+    entry.split_type = payload.split_type
+    entry.entry_date = _resolve_entry_date(payload)
+
+    split_rows = _calculate_split_rows(payload)
+
+    db.query(models.EntryPayer).filter(
+        models.EntryPayer.entry_id == entry.entry_id
+    ).delete(synchronize_session=False)
+    db.query(models.EntrySplit).filter(
+        models.EntrySplit.entry_id == entry.entry_id
+    ).delete(synchronize_session=False)
+    db.flush()
+
+    for p in payload.payers:
+        db.add(
+            models.EntryPayer(
+                entry_id=entry.entry_id,
+                member_id=p.member_id,
+                paid_amount_paise=p.paid_amount_paise,
+            )
+        )
+
+    for member_id, owed_paise, pct_value in split_rows:
+        db.add(
+            models.EntrySplit(
+                entry_id=entry.entry_id,
+                member_id=member_id,
+                owed_amount_paise=owed_paise,
+                percentage_value=pct_value,
+            )
+        )
+
+    db.commit()
+    db.refresh(entry)
+    return _fetch_entry_out(db, entry, member_map, user_map)
+
+
+@app.delete("/entries/{entry_id}", response_model=schemas.MessageOut)
+def delete_entry(
+    entry_id: int,
+    user_id: int = Query(...),
+    db: Session = Depends(database.get_db),
+):
+    entry = db.query(models.Entry).filter(models.Entry.entry_id == entry_id).first()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Entry not found.")
+    _require_group_and_member(db, entry.group_id, user_id)
+
+    db.delete(entry)
+    db.commit()
+    return schemas.MessageOut(message="Entry deleted successfully.")

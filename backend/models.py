@@ -1,5 +1,14 @@
 from datetime import datetime, timezone
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    UniqueConstraint,
+)
 from database import Base
 
 
@@ -38,9 +47,15 @@ class Group(Base):
 
 class GroupMember(Base):
     __tablename__ = "group_members"
+    __table_args__ = (
+        UniqueConstraint("group_id", "user_id", name="uq_group_member_user"),
+        UniqueConstraint("group_id", "display_name", name="uq_group_member_name"),
+    )
 
-    group_id = Column(Integer, ForeignKey("groups.group_id", ondelete="CASCADE"), primary_key=True)
-    user_id = Column(Integer, ForeignKey("users.user_id", ondelete="CASCADE"), primary_key=True)
+    member_id = Column(Integer, primary_key=True, index=True)
+    group_id = Column(Integer, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.user_id"), nullable=True, index=True)
+    display_name = Column(String, nullable=False)
     is_important = Column(Boolean, default=False, nullable=False)
     joined_at = Column(DateTime, default=utc_now)
 
@@ -49,7 +64,7 @@ class Entry(Base):
     __tablename__ = "entries"
 
     entry_id = Column(Integer, primary_key=True, index=True)
-    group_id = Column(Integer, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False)
+    group_id = Column(Integer, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False, index=True)
     title = Column(String, nullable=False)
     entry_type = Column(String, nullable=False, default="EXPENSE")
     total_amount_paise = Column(Integer, nullable=False)
@@ -60,19 +75,25 @@ class Entry(Base):
 
 class EntryPayer(Base):
     __tablename__ = "entry_payers"
+    __table_args__ = (
+        UniqueConstraint("entry_id", "member_id", name="uq_entry_payer_member"),
+    )
 
     payer_id = Column(Integer, primary_key=True, index=True)
-    entry_id = Column(Integer, ForeignKey("entries.entry_id", ondelete="CASCADE"), nullable=False)
-    user_id = Column(Integer, ForeignKey("users.user_id"), nullable=False)
+    entry_id = Column(Integer, ForeignKey("entries.entry_id", ondelete="CASCADE"), nullable=False, index=True)
+    member_id = Column(Integer, ForeignKey("group_members.member_id", ondelete="CASCADE"), nullable=False, index=True)
     paid_amount_paise = Column(Integer, nullable=False)
 
 
 class EntrySplit(Base):
     __tablename__ = "entry_splits"
+    __table_args__ = (
+        UniqueConstraint("entry_id", "member_id", name="uq_entry_split_member"),
+    )
 
     split_id = Column(Integer, primary_key=True, index=True)
-    entry_id = Column(Integer, ForeignKey("entries.entry_id", ondelete="CASCADE"), nullable=False)
-    user_id = Column(Integer, ForeignKey("users.user_id"), nullable=False)
+    entry_id = Column(Integer, ForeignKey("entries.entry_id", ondelete="CASCADE"), nullable=False, index=True)
+    member_id = Column(Integer, ForeignKey("group_members.member_id", ondelete="CASCADE"), nullable=False, index=True)
     owed_amount_paise = Column(Integer, nullable=False)
     percentage_value = Column(Float, nullable=True)
 
@@ -81,7 +102,7 @@ class GroupPhoto(Base):
     __tablename__ = "group_photos"
 
     photo_id = Column(Integer, primary_key=True, index=True)
-    group_id = Column(Integer, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False)
+    group_id = Column(Integer, ForeignKey("groups.group_id", ondelete="CASCADE"), nullable=False, index=True)
     uploaded_by = Column(Integer, ForeignKey("users.user_id"), nullable=False)
     image_url = Column(String, nullable=False)
     caption = Column(String, nullable=True)

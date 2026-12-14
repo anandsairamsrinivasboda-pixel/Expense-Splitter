@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_FLOOR
 import hashlib
+import heapq
 import hmac
 import secrets
 from typing import Dict, List, Optional
@@ -347,7 +348,9 @@ def get_profile(user_id: int, db: Session = Depends(database.get_db)):
 
 @app.patch("/users/{user_id}", response_model=schemas.UserOut)
 def update_profile(
-    user_id: int, payload: schemas.UserUpdate, db: Session = Depends(database.get_db)
+    user_id: int,
+    payload: schemas.UserUpdate,
+    db: Session = Depends(database.get_db),
 ):
     user = _get_active_user(db, user_id)
     updates = payload.model_dump(exclude_unset=True)
@@ -520,7 +523,7 @@ def preview_join_group(
         )
 
     group = db.query(models.Group).filter(models.Group.invite_code == code).first()
-    if not group or not hmac.compare_digest(group.invite_code, code):
+    if not group:
         raise HTTPException(status_code=404, detail="Invalid 6-digit invite code.")
 
     already_joined = (
@@ -568,7 +571,7 @@ def join_group(payload: schemas.GroupJoin, db: Session = Depends(database.get_db
         )
 
     group = db.query(models.Group).filter(models.Group.invite_code == code).first()
-    if not group or not hmac.compare_digest(group.invite_code, code):
+    if not group:
         raise HTTPException(status_code=404, detail="Invalid 6-digit invite code.")
 
     already = (
@@ -747,6 +750,7 @@ def add_participant(
     db.refresh(new_member)
     return _member_to_out(new_member, {})
 
+
 # ---------------------------------------------------------
 # 3. Entries, Splits & Expense History (Week 2 — Page 2 & 3)
 # ---------------------------------------------------------
@@ -837,7 +841,7 @@ def _calculate_split_rows(
             items.append([s.member_id, base, frac, s.percentage_value])
 
         rem = payload.total_amount_paise - sum(item[1] for item in items)
-        if rem < 0 or rem > len(items):
+        if rem < 0 or rem >= len(items):
             raise HTTPException(
                 status_code=400,
                 detail="Percentages must add up to exactly 100% for this amount.",
@@ -1081,13 +1085,15 @@ def update_entry(
     member_map, user_map = _load_group_member_context(db, entry.group_id)
     _validate_members_in_group(payload, member_map)
 
-    entry.title = _resolve_entry_title(payload, member_map, user_map)
+    title = _resolve_entry_title(payload, member_map, user_map)
+    entry_date = _resolve_entry_date(payload)
+    split_rows = _calculate_split_rows(payload)
+
+    entry.title = title
     entry.entry_type = payload.entry_type
     entry.total_amount_paise = payload.total_amount_paise
     entry.split_type = payload.split_type
-    entry.entry_date = _resolve_entry_date(payload)
-
-    split_rows = _calculate_split_rows(payload)
+    entry.entry_date = entry_date
 
     db.query(models.EntryPayer).filter(
         models.EntryPayer.entry_id == entry.entry_id
@@ -1135,3 +1141,153 @@ def delete_entry(
     db.delete(entry)
     db.commit()
     return schemas.MessageOut(message="Entry deleted successfully.")
+
+
+# ---------------------------------------------------------
+# 4. Balances & Greedy Settle-Up (Week 3 — Page 2)
+# ---------------------------------------------------------
+def _simplify_debts(
+    net_balances: Dict[int, int],
+) -> List[tuple[int, int, int]]:
+    creditors: List[tuple[int, int]] = []  # (-amount_paise, member_id)
+    debtors: List[tuple[int, int]] = []    # (negative net_paise, member_id)
+
+    for member_id, net in net_balances.items():
+        if net > 0:
+            heapq.heappush(creditors, (-net, member_id))
+        elif net < 0:
+            heapq.heappush(debtors, (net, member_id))
+
+    transfers: List[tuple[int, int, int]] = []
+    while creditors and debtors:
+        neg_credit, creditor_id = heapq.heappop(creditors)
+        neg_debt, debtor_id = heapq.heappop(debtors)
+
+        credit = -neg_credit
+        debt = -neg_debt
+        transfer_amount = min(credit, debt)
+
+        transfers.append((debtor_id, creditor_id, transfer_amount))
+
+        leftover_credit = credit - transfer_amount
+        leftover_debt = debt - transfer_amount
+
+        if leftover_credit > 0:
+            heapq.heappush(creditors, (-leftover_credit, creditor_id))
+        if leftover_debt > 0:
+            heapq.heappush(debtors, (-leftover_debt, debtor_id))
+
+    return transfers
+
+
+@app.get("/groups/{group_id}/balances", response_model=schemas.GroupBalancesOut)
+def get_group_balances(
+    group_id: int,
+    user_id: int = Query(...),
+    db: Session = Depends(database.get_db),
+):
+    _, membership = _require_group_and_member(db, group_id, user_id)
+    member_map, user_map = _load_group_member_context(db, group_id)
+
+    paid_map: Dict[int, int] = {}
+    share_map: Dict[int, int] = {}
+
+    entries = db.query(models.Entry).filter(models.Entry.group_id == group_id).all()
+    if entries:
+        entry_type_map = {e.entry_id: e.entry_type for e in entries}
+        entry_ids = list(entry_type_map.keys())
+
+        payers = (
+            db.query(models.EntryPayer)
+            .filter(models.EntryPayer.entry_id.in_(entry_ids))
+            .all()
+        )
+        for p in payers:
+            sign = -1 if entry_type_map[p.entry_id] == "INCOME" else 1
+            paid_map[p.member_id] = paid_map.get(p.member_id, 0) + (
+                sign * p.paid_amount_paise
+            )
+
+        splits = (
+            db.query(models.EntrySplit)
+            .filter(models.EntrySplit.entry_id.in_(entry_ids))
+            .all()
+        )
+        for s in splits:
+            sign = -1 if entry_type_map[s.entry_id] == "INCOME" else 1
+            share_map[s.member_id] = share_map.get(s.member_id, 0) + (
+                sign * s.owed_amount_paise
+            )
+
+    net_balances: Dict[int, int] = {}
+    member_balances: List[schemas.MemberBalanceOut] = []
+
+    for mid in sorted(member_map.keys()):
+        member = member_map[mid]
+        user = user_map.get(member.user_id) if member.user_id is not None else None
+        is_claimed = member.user_id is not None
+        is_active = True if not is_claimed else (user is not None and user.is_active)
+
+        paid_paise = paid_map.get(mid, 0)
+        share_paise = share_map.get(mid, 0)
+        net_paise = paid_paise - share_paise
+        net_balances[mid] = net_paise
+
+        member_balances.append(
+            schemas.MemberBalanceOut(
+                member_id=mid,
+                user_id=member.user_id,
+                display_name=_display_name_for_member(member, user_map),
+                is_claimed=is_claimed,
+                is_active=is_active,
+                paid_paise=paid_paise,
+                share_paise=share_paise,
+                net_balance_paise=net_paise,
+            )
+        )
+
+    if sum(net_balances.values()) != 0:
+        raise HTTPException(
+            status_code=500,
+            detail="Group balances do not sum to zero. Check ledger entries.",
+        )
+
+    raw_transfers = _simplify_debts(net_balances)
+    my_transfers: List[schemas.TransferSuggestionOut] = []
+    other_transfers: List[schemas.TransferSuggestionOut] = []
+
+    for from_mid, to_mid, amount_paise in raw_transfers:
+        from_member = member_map[from_mid]
+        to_member = member_map[to_mid]
+        to_user = (
+            user_map.get(to_member.user_id)
+            if to_member.user_id is not None
+            else None
+        )
+        to_upi_id = (
+            to_user.upi_id if (to_user is not None and to_user.is_active) else None
+        )
+
+        suggestion = schemas.TransferSuggestionOut(
+            from_member_id=from_mid,
+            from_user_id=from_member.user_id,
+            from_display_name=_display_name_for_member(from_member, user_map),
+            to_member_id=to_mid,
+            to_user_id=to_member.user_id,
+            to_display_name=_display_name_for_member(to_member, user_map),
+            to_upi_id=to_upi_id,
+            amount_paise=amount_paise,
+        )
+
+        if from_mid == membership.member_id or to_mid == membership.member_id:
+            my_transfers.append(suggestion)
+        else:
+            other_transfers.append(suggestion)
+
+    return schemas.GroupBalancesOut(
+        group_id=group_id,
+        my_net_balance_paise=net_balances.get(membership.member_id, 0),
+        member_balances=member_balances,
+        my_transfers=my_transfers,
+        other_transfers=other_transfers,
+    )

@@ -1,4 +1,5 @@
 from datetime import datetime
+from decimal import Decimal
 from typing import List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -10,10 +11,16 @@ UpiApp = Literal["PhonePe", "Google Pay", "Paytm", "FamPay", "Ask every time"]
 
 def _clean_email(value: str) -> str:
     cleaned = value.strip().lower()
-    if cleaned.count("@") != 1:
+    if any(ch.isspace() for ch in cleaned) or cleaned.count("@") != 1:
         raise ValueError("Enter a valid email address.")
     local, _, domain = cleaned.partition("@")
-    if not local or "." not in domain or domain.startswith(".") or domain.endswith("."):
+    if (
+        not local
+        or "." not in domain
+        or domain.startswith(".")
+        or domain.endswith(".")
+        or ".." in domain
+    ):
         raise ValueError("Enter a valid email address.")
     return cleaned
 
@@ -85,7 +92,7 @@ class VerifyOtpRequest(BaseModel):
     @classmethod
     def check_otp(cls, v: str) -> str:
         cleaned = v.strip()
-        if not (len(cleaned) == 6 and cleaned.isdigit()):
+        if not (len(cleaned) == 6 and cleaned.isascii() and cleaned.isdigit()):
             raise ValueError("OTP must be a 6-digit number.")
         return cleaned
 
@@ -147,7 +154,12 @@ class UserUpdate(BaseModel):
         if not cleaned:
             return None
         parts = cleaned.split("@")
-        if len(parts) != 2 or not parts[0] or not parts[1]:
+        if (
+            any(ch.isspace() for ch in cleaned)
+            or len(parts) != 2
+            or not parts[0]
+            or not parts[1]
+        ):
             raise ValueError("Enter a valid UPI ID (e.g., name@ybl).")
         return cleaned
 
@@ -303,6 +315,7 @@ class GroupJoin(BaseModel):
             )
         return self
 
+
 class GroupImportantUpdate(BaseModel):
     user_id: int
     is_important: bool
@@ -403,13 +416,22 @@ class EntryBase(BaseModel):
         if self.split_type == "PERCENTAGE":
             if any(s.percentage_value is None for s in self.splits):
                 raise ValueError("Every selected person needs a percentage value.")
-            total_pct = sum(s.percentage_value for s in self.splits if s.percentage_value is not None)
-            if abs(total_pct - 100.0) > 1e-4:
+            total_pct = sum(
+                (
+                    Decimal(str(s.percentage_value))
+                    for s in self.splits
+                    if s.percentage_value is not None
+                ),
+                Decimal("0"),
+            )
+            if abs(total_pct - Decimal("100")) > Decimal("0.0001"):
                 raise ValueError("Percentages must add up to 100%.")
         elif self.split_type == "AMOUNT":
             if any(s.owed_amount_paise is None for s in self.splits):
                 raise ValueError("Every selected person needs an exact amount in paise.")
-            total_owed = sum(s.owed_amount_paise for s in self.splits if s.owed_amount_paise is not None)
+            total_owed = sum(
+                s.owed_amount_paise for s in self.splits if s.owed_amount_paise is not None
+            )
             if total_owed != self.total_amount_paise:
                 raise ValueError("Split amounts must equal total_amount_paise.")
 

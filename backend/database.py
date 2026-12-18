@@ -9,7 +9,9 @@ load_dotenv()
 
 raw_url = os.getenv("DATABASE_URL", "").strip()
 if raw_url.startswith("postgres://"):
-    SQLALCHEMY_DATABASE_URL = raw_url.replace("postgres://", "postgresql://", 1)
+    SQLALCHEMY_DATABASE_URL = raw_url.replace("postgres://", "postgresql+psycopg2://", 1)
+elif raw_url.startswith("postgresql://"):
+    SQLALCHEMY_DATABASE_URL = raw_url.replace("postgresql://", "postgresql+psycopg2://", 1)
 else:
     SQLALCHEMY_DATABASE_URL = raw_url or "sqlite:///./expense_splitter.db"
 

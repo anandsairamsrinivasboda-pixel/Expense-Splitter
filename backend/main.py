@@ -4,12 +4,19 @@ from email.message import EmailMessage
 import hashlib
 import heapq
 import hmac
+import json
+import mimetypes
 import os
 import secrets
 import smtplib
 from typing import Dict, List, Optional
+import urllib.error
+import urllib.request
 import uuid
 
+import boto3
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,22 +29,30 @@ import database
 import models
 import schemas
 
-# Load credentials from backend/.env
+# Load credentials from backend/.env when running locally
 load_dotenv()
 
-# Build all 8 tables in SQLite automatically on startup
+# Build all 8 tables automatically on startup
 models.Base.metadata.create_all(bind=database.engine)
 
 app = FastAPI(title="Expense Splitter API")
 
+# Local fallback folder (used only when Neon Object Storage keys aren't set)
 UPLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 
-# Allows your React frontend to talk to this backend during local development
+# Comma-separated origins in Render (e.g. https://your-app.vercel.app); defaults to "*" locally
+raw_origins = os.getenv("ALLOWED_ORIGINS", "*").strip()
+ALLOWED_ORIGINS = [
+    origin.strip().rstrip("/")
+    for origin in raw_origins.split(",")
+    if origin.strip()
+] or ["*"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -45,7 +60,39 @@ app.add_middleware(
 
 OTP_EXPIRE_MINUTES = 10
 INVITE_ALPHABET = "0123456789"
+
+# Neon Object Storage (S3-compatible) configuration
+S3_ENDPOINT = os.getenv("AWS_ENDPOINT_URL_S3", "").strip().rstrip("/")
+S3_ACCESS_KEY = os.getenv("AWS_ACCESS_KEY_ID", "").strip()
+S3_SECRET_KEY = os.getenv("AWS_SECRET_ACCESS_KEY", "").strip()
+S3_REGION = os.getenv("AWS_REGION", "ap-southeast-1").strip()
+S3_BUCKET = os.getenv("S3_BUCKET_NAME", "").strip().strip("/")
+
+USE_S3_STORAGE = bool(S3_ENDPOINT and S3_ACCESS_KEY and S3_SECRET_KEY and S3_BUCKET)
+
+
+def _get_s3_client():
+    return boto3.client(
+        "s3",
+        endpoint_url=S3_ENDPOINT,
+        aws_access_key_id=S3_ACCESS_KEY,
+        aws_secret_access_key=S3_SECRET_KEY,
+        region_name=S3_REGION,
+        config=Config(
+            signature_version="s3v4",
+            s3={"addressing_style": "path"},
+        ),
+    )
+
+
 ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+ALLOWED_IMAGE_MIME_TO_EXT = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
 MAX_PHOTO_BYTES = 8 * 1024 * 1024  # 8 MB limit
 
 
@@ -76,16 +123,89 @@ def verify_password(password: str, stored_hash: Optional[str]) -> bool:
     return hmac.compare_digest(candidate, saved_digest)
 
 
+def _send_via_brevo(
+    recipient_email: str,
+    recipient_name: str,
+    subject: str,
+    text_body: str,
+    reply_to_email: Optional[str] = None,
+    reply_to_name: Optional[str] = None,
+) -> None:
+    api_key = os.getenv("BREVO_API_KEY", "").strip()
+    sender_email = (
+        os.getenv("BREVO_SENDER_EMAIL", "").strip()
+        or os.getenv("GMAIL_SENDER", "").strip()
+    )
+    sender_name = os.getenv("BREVO_SENDER_NAME", "Expense Splitter").strip()
+
+    if not api_key or not sender_email:
+        raise RuntimeError(
+            "BREVO_API_KEY and BREVO_SENDER_EMAIL must be set when OTP_MODE=brevo."
+        )
+
+    payload = {
+        "sender": {"name": sender_name, "email": sender_email},
+        "to": [{"email": recipient_email, "name": recipient_name}],
+        "subject": subject,
+        "textContent": text_body,
+    }
+    if reply_to_email:
+        reply_to = {"email": reply_to_email}
+        if reply_to_name:
+            reply_to["name"] = reply_to_name
+        payload["replyTo"] = reply_to
+
+    req = urllib.request.Request(
+        "https://api.brevo.com/v3/smtp/email",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "accept": "application/json",
+            "api-key": api_key,
+            "content-type": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        if resp.status >= 400:
+            raise RuntimeError(f"Brevo returned HTTP {resp.status}")
+
+
 def _send_otp_email(recipient_email: str, full_name: str, otp: str) -> bool:
-    """Sends OTP via Gmail SMTP when OTP_MODE=gmail. Returns True if sent via email."""
+    """Sends OTP via Brevo HTTPS API (brevo) or Gmail SMTP (gmail). Returns True if emailed."""
     otp_mode = os.getenv("OTP_MODE", "console").strip().lower()
-    if otp_mode != "gmail":
+    if otp_mode not in {"brevo", "gmail"}:
         print(f"[CONSOLE MODE OTP] {recipient_email} -> {otp}")
         return False
 
+    subject = f"{otp} is your Expense Splitter verification code"
+    text_body = (
+        f"Hi {full_name},\n\n"
+        f"Your Expense Splitter verification code is: {otp}\n\n"
+        f"This code expires in {OTP_EXPIRE_MINUTES} minutes. "
+        "If you did not request this, you can safely ignore this email.\n"
+    )
+
+    if otp_mode == "brevo":
+        try:
+            _send_via_brevo(recipient_email, full_name, subject, text_body)
+            return True
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="ignore")
+            print(f"[BREVO OTP ERROR] HTTP {exc.code}: {err_body}")
+            raise HTTPException(
+                status_code=502,
+                detail="Could not send verification email right now. Please try again.",
+            )
+        except Exception as exc:
+            print(f"[BREVO OTP ERROR] {exc}")
+            raise HTTPException(
+                status_code=502,
+                detail="Could not send verification email right now. Please try again.",
+            )
+
+    # Local Gmail SMTP mode
     sender = os.getenv("GMAIL_SENDER", "").strip()
     app_password = os.getenv("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
-
     if not sender or not app_password:
         raise HTTPException(
             status_code=500,
@@ -93,15 +213,10 @@ def _send_otp_email(recipient_email: str, full_name: str, otp: str) -> bool:
         )
 
     msg = EmailMessage()
-    msg["Subject"] = f"{otp} is your Expense Splitter verification code"
+    msg["Subject"] = subject
     msg["From"] = f"Expense Splitter <{sender}>"
     msg["To"] = recipient_email
-    msg.set_content(
-        f"Hi {full_name},\n\n"
-        f"Your Expense Splitter verification code is: {otp}\n\n"
-        f"This code expires in {OTP_EXPIRE_MINUTES} minutes. "
-        "If you did not request this, you can safely ignore this email.\n"
-    )
+    msg.set_content(text_body)
 
     try:
         with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as smtp:
@@ -123,7 +238,7 @@ def _send_otp_email(recipient_email: str, full_name: str, otp: str) -> bool:
 def _send_feedback_email(
     user: models.User, rating: Optional[int], message: str
 ) -> bool:
-    """Emails submitted user feedback to your Gmail inbox when OTP_MODE=gmail."""
+    """Emails submitted app feedback via Brevo (brevo) or Gmail SMTP (gmail) without breaking DB save."""
     otp_mode = os.getenv("OTP_MODE", "console").strip().lower()
     stars_label = (
         f"{'★' * rating}{'☆' * (5 - rating)} ({rating}/5)"
@@ -131,33 +246,24 @@ def _send_feedback_email(
         else "No star rating selected"
     )
 
-    if otp_mode != "gmail":
+    if otp_mode not in {"brevo", "gmail"}:
         print(
             f"[CONSOLE MODE FEEDBACK] From {user.nickname} ({user.email}) "
             f"| {stars_label}: {message}"
         )
         return False
 
-    sender = os.getenv("GMAIL_SENDER", "").strip()
-    app_password = os.getenv("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
+    sender = (
+        os.getenv("BREVO_SENDER_EMAIL", "").strip()
+        or os.getenv("GMAIL_SENDER", "").strip()
+    )
     receiver = (
         os.getenv("FEEDBACK_RECEIVER_EMAIL", "").strip()
         or os.getenv("FEEDBACK_RECEIVER", "").strip()
         or sender
     )
-
-    if not sender or not app_password or not receiver:
-        print(
-            "[FEEDBACK EMAIL SKIPPED] Set GMAIL_SENDER and GMAIL_APP_PASSWORD in backend/.env."
-        )
-        return False
-
-    msg = EmailMessage()
-    msg["Subject"] = f"[Expense Splitter Feedback] {stars_label} — {user.nickname}"
-    msg["From"] = f"Expense Splitter <{sender}>"
-    msg["To"] = receiver
-    msg["Reply-To"] = user.email
-    msg.set_content(
+    subject = f"[Expense Splitter Feedback] {stars_label} — {user.nickname}"
+    text_body = (
         "New feedback received on Expense Splitter:\n\n"
         f"From: {user.full_name} (@{user.nickname})\n"
         f"Email: {user.email}\n"
@@ -167,6 +273,44 @@ def _send_feedback_email(
         f"{message}\n"
     )
 
+    if otp_mode == "brevo":
+        if not receiver:
+            print(
+                "[FEEDBACK EMAIL SKIPPED] Set BREVO_SENDER_EMAIL or FEEDBACK_RECEIVER_EMAIL."
+            )
+            return False
+        try:
+            _send_via_brevo(
+                recipient_email=receiver,
+                recipient_name="Expense Splitter Admin",
+                subject=subject,
+                text_body=text_body,
+                reply_to_email=user.email,
+                reply_to_name=user.full_name,
+            )
+            return True
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="ignore")
+            print(f"[BREVO FEEDBACK ERROR] HTTP {exc.code}: {err_body}")
+            return False
+        except Exception as exc:
+            print(f"[BREVO FEEDBACK ERROR] {exc}")
+            return False
+
+    app_password = os.getenv("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
+    if not sender or not app_password or not receiver:
+        print(
+            "[FEEDBACK EMAIL SKIPPED] Set GMAIL_SENDER and GMAIL_APP_PASSWORD in backend/.env."
+        )
+        return False
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = f"Expense Splitter <{sender}>"
+    msg["To"] = receiver
+    msg["Reply-To"] = user.email
+    msg.set_content(text_body)
+
     try:
         with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as smtp:
             smtp.login(sender, app_password)
@@ -175,6 +319,25 @@ def _send_feedback_email(
     except (smtplib.SMTPException, OSError) as exc:
         print(f"[FEEDBACK EMAIL ERROR] Could not send email: {exc}")
         return False
+
+
+def _delete_photo_storage_file(image_url: str) -> None:
+    """Deletes a photo object from Neon Object Storage (S3) or local uploads/."""
+    s3_prefix = f"{S3_ENDPOINT}/{S3_BUCKET}/" if USE_S3_STORAGE else ""
+    if s3_prefix and image_url.startswith(s3_prefix):
+        object_key = image_url[len(s3_prefix) :]
+        try:
+            _get_s3_client().delete_object(Bucket=S3_BUCKET, Key=object_key)
+        except (BotoCoreError, ClientError) as exc:
+            print(f"[S3 DELETE ERROR] {exc}")
+    elif image_url.startswith("/uploads/"):
+        local_name = os.path.basename(image_url)
+        local_path = os.path.join(UPLOAD_DIR, local_name)
+        if os.path.exists(local_path):
+            try:
+                os.remove(local_path)
+            except OSError:
+                pass
 
 
 def _to_utc_aware(dt: datetime) -> datetime:
@@ -381,10 +544,10 @@ def send_otp(payload: schemas.SendOtpRequest, db: Session = Depends(database.get
             )
         )
 
-    sent_via_gmail = _send_otp_email(payload.email, payload.full_name, otp)
+    email_sent = _send_otp_email(payload.email, payload.full_name, otp)
     db.commit()
 
-    if sent_via_gmail:
+    if email_sent:
         return schemas.SendOtpResponse(
             message="OTP sent to your email. Check your Inbox and Spam folder.",
             debug_otp=None,
@@ -818,8 +981,18 @@ def delete_group(
     db: Session = Depends(database.get_db),
 ):
     group, _ = _require_group_and_member(db, group_id, user_id)
+    photo_urls = [
+        row[0]
+        for row in db.query(models.GroupPhoto.image_url)
+        .filter(models.GroupPhoto.group_id == group_id)
+        .all()
+    ]
     db.delete(group)
     db.commit()
+
+    for url in photo_urls:
+        _delete_photo_storage_file(url)
+
     return schemas.MessageOut(message="Group deleted successfully.")
 
 
@@ -1423,12 +1596,17 @@ def _photo_to_out(
     db: Session,
     photo: models.GroupPhoto,
     member_name_by_user: Optional[Dict[int, str]] = None,
+    user_map: Optional[Dict[int, models.User]] = None,
 ) -> schemas.PhotoOut:
-    uploader = (
-        db.query(models.User)
-        .filter(models.User.user_id == photo.uploaded_by)
-        .first()
-    )
+    if user_map is not None:
+        uploader = user_map.get(photo.uploaded_by)
+    else:
+        uploader = (
+            db.query(models.User)
+            .filter(models.User.user_id == photo.uploaded_by)
+            .first()
+        )
+
     if not uploader or not uploader.is_active:
         uploader_name = "Deleted User"
     elif member_name_by_user and photo.uploaded_by in member_name_by_user:
@@ -1463,57 +1641,73 @@ async def upload_group_photo(
     file: UploadFile = File(...),
     db: Session = Depends(database.get_db),
 ):
-    _get_active_user(db, user_id)
-    group = db.query(models.Group).filter(models.Group.group_id == group_id).first()
-    if not group:
-        raise HTTPException(status_code=404, detail="Group not found.")
+    _, membership = _require_group_and_member(db, group_id, user_id)
 
-    membership = (
-        db.query(models.GroupMember)
-        .filter(
-            models.GroupMember.group_id == group_id,
-            models.GroupMember.user_id == user_id,
-        )
-        .first()
-    )
-    if not membership:
-        raise HTTPException(
-            status_code=403, detail="You are not a member of this group."
-        )
-
+    raw_content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
     ext = os.path.splitext(file.filename or "")[1].lower()
     if ext not in ALLOWED_IMAGE_EXTENSIONS:
-        if file.content_type and file.content_type.startswith("image/"):
-            ext = ".jpg"
+        fallback_ext = ALLOWED_IMAGE_MIME_TO_EXT.get(raw_content_type)
+        if fallback_ext:
+            ext = fallback_ext
         else:
             raise HTTPException(
                 status_code=400,
                 detail="Only image files (.jpg, .png, .webp, .gif) are supported.",
             )
 
-    contents = await file.read()
+    contents = await file.read(MAX_PHOTO_BYTES + 1)
     if not contents:
         raise HTTPException(status_code=400, detail="Uploaded image file is empty.")
     if len(contents) > MAX_PHOTO_BYTES:
         raise HTTPException(status_code=400, detail="Image must be smaller than 8 MB.")
 
     filename = f"{uuid.uuid4().hex}{ext}"
-    filepath = os.path.join(UPLOAD_DIR, filename)
-    with open(filepath, "wb") as f:
-        f.write(contents)
+
+    if USE_S3_STORAGE:
+        object_key = f"groups/{group_id}/{filename}"
+        content_type = (
+            raw_content_type
+            if raw_content_type in ALLOWED_IMAGE_MIME_TO_EXT
+            else (mimetypes.guess_type(filename)[0] or "application/octet-stream")
+        )
+        try:
+            _get_s3_client().put_object(
+                Bucket=S3_BUCKET,
+                Key=object_key,
+                Body=contents,
+                ContentType=content_type,
+                CacheControl="public, max-age=31536000, immutable",
+            )
+        except (BotoCoreError, ClientError) as exc:
+            print(f"[S3 UPLOAD ERROR] {exc}")
+            raise HTTPException(
+                status_code=502,
+                detail="Could not upload receipt image to cloud storage.",
+            )
+        image_url = f"{S3_ENDPOINT}/{S3_BUCKET}/{object_key}"
+    else:
+        filepath = os.path.join(UPLOAD_DIR, filename)
+        with open(filepath, "wb") as f:
+            f.write(contents)
+        image_url = f"/uploads/{filename}"
 
     clean_caption = caption.strip() if caption and caption.strip() else None
 
     new_photo = models.GroupPhoto(
         group_id=group_id,
         uploaded_by=user_id,
-        image_url=f"/uploads/{filename}",
+        image_url=image_url,
         caption=clean_caption,
     )
-    db.add(new_photo)
-    db.commit()
-    db.refresh(new_photo)
+    try:
+        db.add(new_photo)
+        db.commit()
+    except Exception:
+        db.rollback()
+        _delete_photo_storage_file(image_url)
+        raise
 
+    db.refresh(new_photo)
     return _photo_to_out(db, new_photo, {user_id: membership.display_name})
 
 
@@ -1547,7 +1741,16 @@ def list_group_photos(
         .order_by(models.GroupPhoto.uploaded_at.desc(), models.GroupPhoto.photo_id.desc())
         .all()
     )
-    return [_photo_to_out(db, p, member_name_by_user) for p in photos]
+    if not photos:
+        return []
+
+    uploader_ids = {p.uploaded_by for p in photos}
+    uploaders = (
+        db.query(models.User).filter(models.User.user_id.in_(uploader_ids)).all()
+    )
+    user_map = {u.user_id: u for u in uploaders}
+
+    return [_photo_to_out(db, p, member_name_by_user, user_map) for p in photos]
 
 
 @app.delete("/photos/{photo_id}", response_model=schemas.MessageOut)
@@ -1578,17 +1781,11 @@ def delete_group_photo(
             status_code=403, detail="You are not a member of this group."
         )
 
-    if photo.image_url.startswith("/uploads/"):
-        local_name = os.path.basename(photo.image_url)
-        local_path = os.path.join(UPLOAD_DIR, local_name)
-        if os.path.exists(local_path):
-            try:
-                os.remove(local_path)
-            except OSError:
-                pass
-
+    image_url = photo.image_url
     db.delete(photo)
     db.commit()
+
+    _delete_photo_storage_file(image_url)
     return schemas.MessageOut(message="Photo deleted.")
 
 

@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 EntryType = Literal["EXPENSE", "INCOME", "TRANSFER"]
 SplitType = Literal["EQUALLY", "PERCENTAGE", "AMOUNT"]
-UpiApp = Literal["PhonePe", "Google Pay", "Paytm", "FamPay", "Ask every time"]
+UpiApp = Literal["PhonePe","BHIM","Google Pay", "Paytm", "FamPay", "Ask every time"]
 
 
 def _clean_email(value: str) -> str:

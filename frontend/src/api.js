@@ -82,7 +82,19 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  // Page 4: Profile
   getProfile: (userId) => request(`/users/${userId}`),
+
+  updateProfile: (userId, payload) =>
+    request(`/users/${userId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteProfile: (userId) =>
+    request(`/users/${userId}`, {
+      method: "DELETE",
+    }),
 
   // Page 1: Home & Groups
   getHome: (userId, search = "") => {
@@ -114,5 +126,82 @@ export const api = {
     request(`/groups/${groupId}/important`, {
       method: "PATCH",
       body: JSON.stringify({ user_id: userId, is_important: isImportant }),
+    }),
+
+  // Page 2 & 3: Group Ledger, Members, Entries & Balances
+  getGroup: (groupId, userId) =>
+    request(`/groups/${groupId}?user_id=${userId}`),
+
+  updateGroup: (groupId, userId, payload) =>
+    request(`/groups/${groupId}?user_id=${userId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteGroup: (groupId, userId) =>
+    request(`/groups/${groupId}?user_id=${userId}`, {
+      method: "DELETE",
+    }),
+
+  addParticipant: (groupId, userId, displayName) =>
+    request(`/groups/${groupId}/participants?user_id=${userId}`, {
+      method: "POST",
+      body: JSON.stringify({ display_name: displayName }),
+    }),
+
+  getGroupEntries: (groupId, userId, search = "") => {
+    const trimmed = search.trim();
+    const qs = trimmed ? `&search=${encodeURIComponent(trimmed)}` : "";
+    return request(`/groups/${groupId}/entries?user_id=${userId}${qs}`);
+  },
+
+  createEntry: (userId, payload) =>
+    request(`/entries?user_id=${userId}`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateEntry: (entryId, userId, payload) =>
+    request(`/entries/${entryId}?user_id=${userId}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteEntry: (entryId, userId) =>
+    request(`/entries/${entryId}?user_id=${userId}`, {
+      method: "DELETE",
+    }),
+
+  getGroupBalances: (groupId, userId) =>
+    request(`/groups/${groupId}/balances?user_id=${userId}`),
+
+  // Page 2 (Tab 3): Photos / Bills
+  getGroupPhotos: (groupId, userId) =>
+    request(`/groups/${groupId}/photos?user_id=${userId}`),
+
+  uploadGroupPhoto: (groupId, { userId, caption, file }) => {
+    const formData = new FormData();
+    formData.append("user_id", String(userId));
+    if (caption && caption.trim()) {
+      formData.append("caption", caption.trim());
+    }
+    formData.append("file", file);
+
+    return request(`/groups/${groupId}/photos`, {
+      method: "POST",
+      body: formData,
+    });
+  },
+
+  deleteGroupPhoto: (photoId, userId) =>
+    request(`/photos/${photoId}?user_id=${userId}`, {
+      method: "DELETE",
+    }),
+
+  // Page 1 (Menu): Review / Feedback
+  submitFeedback: (payload) =>
+    request("/feedback", {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
 };

@@ -1,13 +1,19 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_FLOOR
+from email.message import EmailMessage
 import hashlib
 import heapq
 import hmac
+import os
 import secrets
+import smtplib
 from typing import Dict, List, Optional
+import uuid
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -16,10 +22,17 @@ import database
 import models
 import schemas
 
+# Load credentials from backend/.env
+load_dotenv()
+
 # Build all 8 tables in SQLite automatically on startup
 models.Base.metadata.create_all(bind=database.engine)
 
 app = FastAPI(title="Expense Splitter API")
+
+UPLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 
 # Allows your React frontend to talk to this backend during local development
 app.add_middleware(
@@ -32,6 +45,8 @@ app.add_middleware(
 
 OTP_EXPIRE_MINUTES = 10
 INVITE_ALPHABET = "0123456789"
+ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+MAX_PHOTO_BYTES = 8 * 1024 * 1024  # 8 MB limit
 
 
 # ---------------------------------------------------------
@@ -59,6 +74,107 @@ def verify_password(password: str, stored_hash: Optional[str]) -> bool:
         100_000,
     ).hex()
     return hmac.compare_digest(candidate, saved_digest)
+
+
+def _send_otp_email(recipient_email: str, full_name: str, otp: str) -> bool:
+    """Sends OTP via Gmail SMTP when OTP_MODE=gmail. Returns True if sent via email."""
+    otp_mode = os.getenv("OTP_MODE", "console").strip().lower()
+    if otp_mode != "gmail":
+        print(f"[CONSOLE MODE OTP] {recipient_email} -> {otp}")
+        return False
+
+    sender = os.getenv("GMAIL_SENDER", "").strip()
+    app_password = os.getenv("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
+
+    if not sender or not app_password:
+        raise HTTPException(
+            status_code=500,
+            detail="Gmail credentials are missing in backend/.env.",
+        )
+
+    msg = EmailMessage()
+    msg["Subject"] = f"{otp} is your Expense Splitter verification code"
+    msg["From"] = f"Expense Splitter <{sender}>"
+    msg["To"] = recipient_email
+    msg.set_content(
+        f"Hi {full_name},\n\n"
+        f"Your Expense Splitter verification code is: {otp}\n\n"
+        f"This code expires in {OTP_EXPIRE_MINUTES} minutes. "
+        "If you did not request this, you can safely ignore this email.\n"
+    )
+
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as smtp:
+            smtp.login(sender, app_password)
+            smtp.send_message(msg)
+        return True
+    except smtplib.SMTPAuthenticationError:
+        raise HTTPException(
+            status_code=500,
+            detail="Gmail authentication failed. Check GMAIL_SENDER and GMAIL_APP_PASSWORD in backend/.env.",
+        )
+    except (smtplib.SMTPException, OSError):
+        raise HTTPException(
+            status_code=502,
+            detail="Could not send OTP email. Check your internet connection or set OTP_MODE=console in backend/.env.",
+        )
+
+
+def _send_feedback_email(
+    user: models.User, rating: Optional[int], message: str
+) -> bool:
+    """Emails submitted user feedback to your Gmail inbox when OTP_MODE=gmail."""
+    otp_mode = os.getenv("OTP_MODE", "console").strip().lower()
+    stars_label = (
+        f"{'★' * rating}{'☆' * (5 - rating)} ({rating}/5)"
+        if rating is not None
+        else "No star rating selected"
+    )
+
+    if otp_mode != "gmail":
+        print(
+            f"[CONSOLE MODE FEEDBACK] From {user.nickname} ({user.email}) "
+            f"| {stars_label}: {message}"
+        )
+        return False
+
+    sender = os.getenv("GMAIL_SENDER", "").strip()
+    app_password = os.getenv("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
+    receiver = (
+        os.getenv("FEEDBACK_RECEIVER_EMAIL", "").strip()
+        or os.getenv("FEEDBACK_RECEIVER", "").strip()
+        or sender
+    )
+
+    if not sender or not app_password or not receiver:
+        print(
+            "[FEEDBACK EMAIL SKIPPED] Set GMAIL_SENDER and GMAIL_APP_PASSWORD in backend/.env."
+        )
+        return False
+
+    msg = EmailMessage()
+    msg["Subject"] = f"[Expense Splitter Feedback] {stars_label} — {user.nickname}"
+    msg["From"] = f"Expense Splitter <{sender}>"
+    msg["To"] = receiver
+    msg["Reply-To"] = user.email
+    msg.set_content(
+        "New feedback received on Expense Splitter:\n\n"
+        f"From: {user.full_name} (@{user.nickname})\n"
+        f"Email: {user.email}\n"
+        f"User ID: {user.user_id}\n"
+        f"Rating: {stars_label}\n\n"
+        "Feedback:\n"
+        f"{message}\n"
+    )
+
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as smtp:
+            smtp.login(sender, app_password)
+            smtp.send_message(msg)
+        return True
+    except (smtplib.SMTPException, OSError) as exc:
+        print(f"[FEEDBACK EMAIL ERROR] Could not send email: {exc}")
+        return False
 
 
 def _to_utc_aware(dt: datetime) -> datetime:
@@ -265,10 +381,17 @@ def send_otp(payload: schemas.SendOtpRequest, db: Session = Depends(database.get
             )
         )
 
+    sent_via_gmail = _send_otp_email(payload.email, payload.full_name, otp)
     db.commit()
-    print(f"[TEST MODE OTP] {payload.email} -> {otp}")
+
+    if sent_via_gmail:
+        return schemas.SendOtpResponse(
+            message="OTP sent to your email. Check your Inbox and Spam folder.",
+            debug_otp=None,
+        )
+
     return schemas.SendOtpResponse(
-        message="OTP sent (test mode: returned in debug_otp and terminal).",
+        message="OTP generated (console mode).",
         debug_otp=otp,
     )
 
@@ -752,7 +875,7 @@ def add_participant(
 
 
 # ---------------------------------------------------------
-# 3. Entries, Splits & Expense History (Week 2 — Page 2 & 3)
+# 3. Entries, Splits & Expense History (Page 2 & Page 3)
 # ---------------------------------------------------------
 def _display_name_for_member(
     member: models.GroupMember, user_map: Dict[int, models.User]
@@ -1144,7 +1267,7 @@ def delete_entry(
 
 
 # ---------------------------------------------------------
-# 4. Balances & Greedy Settle-Up (Week 3 — Page 2)
+# 4. Balances & Greedy Settle-Up (Page 2 — Includes to_upi_id)
 # ---------------------------------------------------------
 def _simplify_debts(
     net_balances: Dict[int, int],
@@ -1290,4 +1413,219 @@ def get_group_balances(
         member_balances=member_balances,
         my_transfers=my_transfers,
         other_transfers=other_transfers,
+    )
+
+
+# ---------------------------------------------------------
+# 5. Photos / Bills Tab (Page 2 — Tab 3)
+# ---------------------------------------------------------
+def _photo_to_out(
+    db: Session,
+    photo: models.GroupPhoto,
+    member_name_by_user: Optional[Dict[int, str]] = None,
+) -> schemas.PhotoOut:
+    uploader = (
+        db.query(models.User)
+        .filter(models.User.user_id == photo.uploaded_by)
+        .first()
+    )
+    if not uploader or not uploader.is_active:
+        uploader_name = "Deleted User"
+    elif member_name_by_user and photo.uploaded_by in member_name_by_user:
+        uploader_name = member_name_by_user[photo.uploaded_by]
+    else:
+        member = (
+            db.query(models.GroupMember)
+            .filter(
+                models.GroupMember.group_id == photo.group_id,
+                models.GroupMember.user_id == photo.uploaded_by,
+            )
+            .first()
+        )
+        uploader_name = member.display_name if member else uploader.nickname
+
+    return schemas.PhotoOut(
+        photo_id=photo.photo_id,
+        group_id=photo.group_id,
+        uploaded_by=photo.uploaded_by,
+        uploaded_by_name=uploader_name,
+        image_url=photo.image_url,
+        caption=photo.caption,
+        uploaded_at=photo.uploaded_at,
+    )
+
+
+@app.post("/groups/{group_id}/photos", response_model=schemas.PhotoOut)
+async def upload_group_photo(
+    group_id: int,
+    user_id: int = Form(...),
+    caption: Optional[str] = Form(default=None),
+    file: UploadFile = File(...),
+    db: Session = Depends(database.get_db),
+):
+    _get_active_user(db, user_id)
+    group = db.query(models.Group).filter(models.Group.group_id == group_id).first()
+    if not group:
+        raise HTTPException(status_code=404, detail="Group not found.")
+
+    membership = (
+        db.query(models.GroupMember)
+        .filter(
+            models.GroupMember.group_id == group_id,
+            models.GroupMember.user_id == user_id,
+        )
+        .first()
+    )
+    if not membership:
+        raise HTTPException(
+            status_code=403, detail="You are not a member of this group."
+        )
+
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in ALLOWED_IMAGE_EXTENSIONS:
+        if file.content_type and file.content_type.startswith("image/"):
+            ext = ".jpg"
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Only image files (.jpg, .png, .webp, .gif) are supported.",
+            )
+
+    contents = await file.read()
+    if not contents:
+        raise HTTPException(status_code=400, detail="Uploaded image file is empty.")
+    if len(contents) > MAX_PHOTO_BYTES:
+        raise HTTPException(status_code=400, detail="Image must be smaller than 8 MB.")
+
+    filename = f"{uuid.uuid4().hex}{ext}"
+    filepath = os.path.join(UPLOAD_DIR, filename)
+    with open(filepath, "wb") as f:
+        f.write(contents)
+
+    clean_caption = caption.strip() if caption and caption.strip() else None
+
+    new_photo = models.GroupPhoto(
+        group_id=group_id,
+        uploaded_by=user_id,
+        image_url=f"/uploads/{filename}",
+        caption=clean_caption,
+    )
+    db.add(new_photo)
+    db.commit()
+    db.refresh(new_photo)
+
+    return _photo_to_out(db, new_photo, {user_id: membership.display_name})
+
+
+@app.get("/groups/{group_id}/photos", response_model=List[schemas.PhotoOut])
+def list_group_photos(
+    group_id: int,
+    user_id: int = Query(...),
+    db: Session = Depends(database.get_db),
+):
+    _get_active_user(db, user_id)
+    group = db.query(models.Group).filter(models.Group.group_id == group_id).first()
+    if not group:
+        raise HTTPException(status_code=404, detail="Group not found.")
+
+    members = (
+        db.query(models.GroupMember)
+        .filter(models.GroupMember.group_id == group_id)
+        .all()
+    )
+    member_name_by_user = {
+        m.user_id: m.display_name for m in members if m.user_id is not None
+    }
+    if user_id not in member_name_by_user:
+        raise HTTPException(
+            status_code=403, detail="You are not a member of this group."
+        )
+
+    photos = (
+        db.query(models.GroupPhoto)
+        .filter(models.GroupPhoto.group_id == group_id)
+        .order_by(models.GroupPhoto.uploaded_at.desc(), models.GroupPhoto.photo_id.desc())
+        .all()
+    )
+    return [_photo_to_out(db, p, member_name_by_user) for p in photos]
+
+
+@app.delete("/photos/{photo_id}", response_model=schemas.MessageOut)
+def delete_group_photo(
+    photo_id: int,
+    user_id: int = Query(...),
+    db: Session = Depends(database.get_db),
+):
+    _get_active_user(db, user_id)
+    photo = (
+        db.query(models.GroupPhoto)
+        .filter(models.GroupPhoto.photo_id == photo_id)
+        .first()
+    )
+    if not photo:
+        raise HTTPException(status_code=404, detail="Photo not found.")
+
+    membership = (
+        db.query(models.GroupMember)
+        .filter(
+            models.GroupMember.group_id == photo.group_id,
+            models.GroupMember.user_id == user_id,
+        )
+        .first()
+    )
+    if not membership:
+        raise HTTPException(
+            status_code=403, detail="You are not a member of this group."
+        )
+
+    if photo.image_url.startswith("/uploads/"):
+        local_name = os.path.basename(photo.image_url)
+        local_path = os.path.join(UPLOAD_DIR, local_name)
+        if os.path.exists(local_path):
+            try:
+                os.remove(local_path)
+            except OSError:
+                pass
+
+    db.delete(photo)
+    db.commit()
+    return schemas.MessageOut(message="Photo deleted.")
+
+
+# ---------------------------------------------------------
+# 6. Review / Feedback (Saves to DB + Emails Developer)
+# ---------------------------------------------------------
+@app.post("/feedback", response_model=schemas.FeedbackOut)
+def create_feedback(
+    payload: schemas.FeedbackCreate,
+    db: Session = Depends(database.get_db),
+):
+    user = _get_active_user(db, payload.user_id)
+
+    entry = models.Feedback(
+        user_id=user.user_id,
+        rating=payload.rating,
+        message=payload.message,
+    )
+    db.add(entry)
+    db.commit()
+    db.refresh(entry)
+
+    _send_feedback_email(user, entry.rating, entry.message)
+    return entry
+
+
+@app.get("/feedback", response_model=List[schemas.FeedbackOut])
+def list_feedback(
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(database.get_db),
+):
+    return (
+        db.query(models.Feedback)
+        .order_by(
+            models.Feedback.created_at.desc(),
+            models.Feedback.feedback_id.desc(),
+        )
+        .limit(limit)
+        .all()
     )

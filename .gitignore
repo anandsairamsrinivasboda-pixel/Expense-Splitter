@@ -168,3 +168,5 @@ env/
 *.db
 *.sqlite
 *.sqlite3
+# Uploaded receipt photos
+uploads/

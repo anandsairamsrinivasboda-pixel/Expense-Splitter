@@ -20,6 +20,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
@@ -1622,12 +1623,19 @@ def _photo_to_out(
         )
         uploader_name = member.display_name if member else uploader.nickname
 
+    s3_prefix = f"{S3_ENDPOINT}/{S3_BUCKET}/" if USE_S3_STORAGE else ""
+    display_url = (
+        f"/photos/{photo.photo_id}/image"
+        if s3_prefix and photo.image_url.startswith(s3_prefix)
+        else photo.image_url
+    )
+
     return schemas.PhotoOut(
         photo_id=photo.photo_id,
         group_id=photo.group_id,
         uploaded_by=photo.uploaded_by,
         uploaded_by_name=uploader_name,
-        image_url=photo.image_url,
+        image_url=display_url,
         caption=photo.caption,
         uploaded_at=photo.uploaded_at,
     )
@@ -1751,6 +1759,73 @@ def list_group_photos(
     user_map = {u.user_id: u for u in uploaders}
 
     return [_photo_to_out(db, p, member_name_by_user, user_map) for p in photos]
+
+
+@app.get("/photos/{photo_id}/image")
+def get_group_photo_image(
+    photo_id: int,
+    db: Session = Depends(database.get_db),
+):
+    photo = (
+        db.query(models.GroupPhoto)
+        .filter(models.GroupPhoto.photo_id == photo_id)
+        .first()
+    )
+    if not photo:
+        raise HTTPException(status_code=404, detail="Photo not found.")
+
+    s3_prefix = f"{S3_ENDPOINT}/{S3_BUCKET}/" if USE_S3_STORAGE else ""
+    if not (s3_prefix and photo.image_url.startswith(s3_prefix)):
+        raise HTTPException(
+            status_code=404, detail="Image not stored in cloud storage."
+        )
+
+    object_key = photo.image_url[len(s3_prefix) :]
+    if not object_key:
+        raise HTTPException(status_code=404, detail="Image key is missing.")
+
+    try:
+        obj = _get_s3_client().get_object(Bucket=S3_BUCKET, Key=object_key)
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code in {"NoSuchKey", "404", "NotFound"}:
+            raise HTTPException(status_code=404, detail="Image not found in storage.")
+        print(f"[S3 FETCH ERROR] {exc}")
+        raise HTTPException(status_code=502, detail="Could not load receipt image.")
+    except BotoCoreError as exc:
+        print(f"[S3 FETCH ERROR] {exc}")
+        raise HTTPException(status_code=502, detail="Could not load receipt image.")
+
+    body = obj["Body"]
+    raw_content_type = (
+        (obj.get("ContentType") or "").split(";", 1)[0].strip().lower()
+    )
+    if raw_content_type == "image/jpg":
+        content_type = "image/jpeg"
+    elif raw_content_type in ALLOWED_IMAGE_MIME_TO_EXT:
+        content_type = raw_content_type
+    else:
+        guessed_type = (mimetypes.guess_type(object_key)[0] or "").lower()
+        content_type = (
+            guessed_type
+            if guessed_type in ALLOWED_IMAGE_MIME_TO_EXT
+            else "application/octet-stream"
+        )
+
+    def stream_body():
+        try:
+            yield from body.iter_chunks(chunk_size=65536)
+        finally:
+            body.close()
+
+    return StreamingResponse(
+        stream_body(),
+        media_type=content_type,
+        headers={
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @app.delete("/photos/{photo_id}", response_model=schemas.MessageOut)
